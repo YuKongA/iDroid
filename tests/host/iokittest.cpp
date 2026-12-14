@@ -274,20 +274,37 @@ static void test_touch_startup() {
     expect("open and arm pointer queue", 0, 1);
     return;
   }
-  auto send = [](Input::Kind kind, int source, uint32_t finger, uint32_t phase) {
-    hostlink::deliver_input({.kind = kind, .source = source, .a = finger, .b = phase, .x = .5f, .y = .5f});
+  auto send = [](Input::Kind kind, int source, uint32_t finger, uint32_t phase, uint64_t time_ns = 0) {
+    hostlink::deliver_input({.kind = kind, .source = source, .a = finger, .b = phase,
+                             .x = .5f, .y = .5f, .time_ns = time_ns});
   };
-  auto tap_trackpad = [&] {
-    uint32_t start = pointer[2];
-    send(Input::kTrackpad, 2, 0, 0);
-    send(Input::kTrackpad, 2, 0, 2);
-    // Pointer report: 28-byte event header, then a 48-byte pointer with button mask at 40.
-    constexpr uint32_t mask_word = 3 + (4 + 28 + 40) / sizeof(uint32_t);
-    return pointer[2] - start >= 4 + 28 + 48 ? pointer[mask_word + start / sizeof(uint32_t)] : 0;
+  auto tap_trackpad = [&](uint64_t down_ns) {
+    uint32_t offset = pointer[2];
+    send(Input::kTrackpad, 2, 0, 0, down_ns);
+    const bool quiet_on_down = pointer[2] == offset;
+    send(Input::kTrackpad, 2, 0, 2, down_ns + 50'000'000);
+    if (!quiet_on_down) return false;
+
+    // A queue entry has a size word, a 28-byte event header and a 48-byte pointer report.
+    // Use the entry size to skip the button child when advancing to the next report.
+    constexpr uint32_t kMinReportBytes = 28 + 48;
+    constexpr uint32_t kButtonMaskWord = (28 + 40) / sizeof(uint32_t);
+    const uint32_t end = pointer[2];
+    for (uint32_t mask : {1u, 0u}) {
+      if (end - offset < sizeof(uint32_t) + kMinReportBytes) return false;
+      const uint32_t* entry = pointer + 3 + offset / sizeof(uint32_t);
+      const uint32_t size = entry[0];
+      if (size < kMinReportBytes || size % sizeof(uint32_t) || size > end - offset - sizeof(uint32_t))
+        return false;
+      if (entry[1 + kButtonMaskWord] != mask) return false;
+      offset += sizeof(uint32_t) + size;
+    }
+    return offset == end;
   };
 
+  // Keep the taps a second apart so the second cannot start a tap-and-drag.
   send(Input::kTouch, 1, 1, 0);  // touchscreen exists but isn't open yet
-  expect("explicit trackpad tap works before touchscreen opens", tap_trackpad(), 1);
+  expect("explicit trackpad tap works before touchscreen opens", tap_trackpad(1'000'000'000), 1);
   const auto* touch = open_hid_queue(3, touch_conn);
   if (!touch) {
     expect("open touchscreen queue", 0, 1);
@@ -299,7 +316,7 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   send(Input::kTouch, 1, 1, 3);
   expect("discarded direct downs produce no orphan moves, ups or cancels", touch[2], 0);
-  expect("trackpad still emits a left-click after the early touch ends", tap_trackpad(), 1);
+  expect("trackpad still emits a left-click after the early touch ends", tap_trackpad(2'000'000'000), 1);
   uint32_t pointer_tail = pointer[2];
   send(Input::kTouch, 1, 0, 0);
   uint32_t touch_down_tail = touch[2];
