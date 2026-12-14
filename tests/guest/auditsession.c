@@ -12,7 +12,7 @@ int main(void) {
   auditinfo_addr_t first = {.ai_auid = 501, .ai_asid = AU_ASSIGN_ASID,
                             .ai_termid = {.at_type = AU_IPv4}};
   assert(setaudit_addr(&first, sizeof first) == 0);
-  assert(first.ai_mask.am_success == ~0u && first.ai_mask.am_failure == ~0u);
+  assert(first.ai_mask.am_success == 0 && first.ai_mask.am_failure == 0);
   assert(first.ai_asid != AU_ASSIGN_ASID && first.ai_asid != AU_DEFAUDITSID);
   assert(first.ai_asid != initial.ai_asid);
   assert(getaudit_addr(&current, sizeof current) == 0);
@@ -20,9 +20,9 @@ int main(void) {
 
   auditinfo_addr_t second = first;
   second.ai_asid = AU_DEFAUDITSID;
-  second.ai_mask = (au_mask_t){0};
+  second.ai_mask = (au_mask_t){.am_success = 0x100u, .am_failure = 0x200u};
   assert(setaudit_addr(&second, sizeof second) == 0);
-  assert(second.ai_mask.am_success == ~0u && second.ai_mask.am_failure == ~0u);
+  assert(second.ai_mask.am_success == 0x100u && second.ai_mask.am_failure == 0x200u);
   assert(second.ai_asid != AU_DEFAUDITSID && second.ai_asid != AU_ASSIGN_ASID);
   assert(second.ai_asid != first.ai_asid && second.ai_asid != initial.ai_asid);
   assert(getaudit_addr(&current, sizeof current) == 0 && current.ai_asid == second.ai_asid);

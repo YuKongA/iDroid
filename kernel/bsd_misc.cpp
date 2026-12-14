@@ -426,8 +426,6 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // XNU returns the allocated session to the caller after adopting it. launchd
       // uses this ASID to pass the new session to the processes it spawns.
       if (assign) {
-        // XNU's getaudit_addr view reports all bits set in both masks for root.
-        if (proc::cred().euid == 0) memset(addr + 4, 0xff, 8);
         memcpy(addr + 36, &asid, 4);
         if (!copy_out(a[0], addr, sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
       }
