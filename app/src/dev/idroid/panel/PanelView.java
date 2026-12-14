@@ -17,6 +17,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.MessageQueue;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -198,6 +199,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final SparseIntArray mouseButtons = new SparseIntArray();
     private final SparseIntArray trackpadButtons = new SparseIntArray();
     private final SparseBooleanArray mouseSplashPresses = new SparseBooleanArray();
+    // Android can pair a synthetic cancel with the start of a different device's stream.
+    private int canceledPointerDevice, canceledPointerFlags;
+    private long canceledPointerTime;
+    private static final Handler POINTER_CANCEL_HANDLER = new Handler(Looper.getMainLooper());
+    private final MessageQueue.IdleHandler pointerCancelIdle = () -> {
+        synchronized (lock) {
+            finishPointerCancel();
+        }
+        return false;
+    };
+    private final Runnable armPointerCancel = () -> {
+        synchronized (lock) {
+            if (canceledPointerTime != 0) Looper.myQueue().addIdleHandler(pointerCancelIdle);
+        }
+    };
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
     private volatile boolean naturalScroll;
@@ -1516,10 +1532,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (link != null && (held & ~remaining) != 0) link.pointer(nanos, remaining, flags, 0f, 0f);
     }
 
+    private void finishPointerCancel() {
+        if (canceledPointerTime == 0) return;
+        releasePointer(canceledPointerDevice, canceledPointerFlags, canceledPointerTime);
+        clearPointerCancel();
+    }
+
+    private void clearPointerCancel() {
+        if (canceledPointerTime == 0) return;
+        canceledPointerTime = 0;
+        POINTER_CANCEL_HANDLER.removeCallbacks(armPointerCancel);
+        Looper.getMainLooper().getQueue().removeIdleHandler(pointerCancelIdle);
+    }
+
     private void clearPointerState() {
         mouseButtons.clear();
         trackpadButtons.clear();
         mouseSplashPresses.clear();
+        clearPointerCancel();
         mouseHasLast = false;
     }
 
@@ -1547,6 +1577,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 || action == MotionEvent.ACTION_HOVER_EXIT;
         boolean up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
         synchronized (lock) {
+            if (canceledPointerTime != 0) {
+                // The dispatcher sends the new stream start right after its cancel, with the same timestamp.
+                if (device != canceledPointerDevice && timeOf(e) == canceledPointerTime
+                        && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_HOVER_ENTER)) {
+                    clearPointerCancel();
+                } else {
+                    finishPointerCancel();
+                }
+            }
             if (splashStart != 0) {
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
                     splashFade = SystemClock.uptimeMillis();
@@ -1572,8 +1611,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_CANCEL) {
                 mouseHasLast = false;
-                // Android can cancel the current pointer stream when another mouse moves.
-                // Buttons stay held until a report, device removal, or loss of panel focus.
+                if (action == MotionEvent.ACTION_CANCEL && pointerButtons(flags).get(device) != 0) {
+                    canceledPointerDevice = device;
+                    canceledPointerFlags = flags;
+                    canceledPointerTime = timeOf(e);
+                    // A native input callback can arrive after this idle turn has already run.
+                    // Arm from a Java message so the next idle turn will see the handler.
+                    POINTER_CANCEL_HANDLER.post(armPointerCancel);
+                }
                 return true;
             }
             float nx, ny;

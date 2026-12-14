@@ -103,8 +103,7 @@ struct Input {
 using InputSink = void (*)(const Input&);
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
-void start();
-void set_input_sink(InputSink sink);
+void start(InputSink sink);
 
 // Serves the battery link from the first process, which lives as long as the system: the
 // gauge has its first reading before the processes that read it start. Readings go to
@@ -168,7 +167,7 @@ inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
-void changed(bool shown_by_host = false);
+void changed(InputSink sink, bool shown_by_host = false);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.

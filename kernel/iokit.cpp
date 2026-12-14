@@ -1556,6 +1556,8 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+void input_from_host(const hostlink::Input& in);
+
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
@@ -1603,7 +1605,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  if (!on_host) hostlink::changed(input_from_host);
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1686,7 +1688,7 @@ void* show_swaps(void*) {
           // of the panel link that takes those: a tool's screenshot.)
           settle = false;
           hold.unlock();
-          hostlink::changed(g_front_on_host.load());
+          hostlink::changed(input_from_host, g_front_on_host.load());
           hold.lock();
         }
       }
@@ -1859,7 +1861,7 @@ std::vector<int> g_mouse_sources;  // links that currently report a mouse
 struct MouseReport {
   int source;
   uint32_t previous_buttons, buttons;
-  bool absolute;
+  bool absolute, wheel;
   float x, y;
   uint64_t time_ns;
 };
@@ -2427,30 +2429,43 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
 
-void queue_mouse_report(const hostlink::Input& in, uint32_t previous, uint32_t buttons, bool absolute) {
-  if (!absolute && previous == buttons) return;
-  // Coalesce consecutive absolute moves without coalescing button transitions.
+void queue_mouse_report(const hostlink::Input& in, uint32_t previous = 0, uint32_t buttons = 0) {
+  const bool wheel = in.kind == hostlink::Input::kWheel;
+  const bool absolute = !wheel && (in.b & hostlink::kPointerAbsolute);
+  if (!wheel && !absolute && previous == buttons) return;
+  // Do not coalesce across wheel events or button transitions.
   if (absolute && !g_pending_mouse_reports.empty()) {
     const MouseReport& last = g_pending_mouse_reports.back();
     if (last.absolute && last.previous_buttons == last.buttons) g_pending_mouse_reports.pop_back();
   }
-  if (g_pending_mouse_reports.size() == kPendingMouseReports)
-    g_pending_mouse_reports.erase(g_pending_mouse_reports.begin());
-  g_pending_mouse_reports.push_back({in.source, previous, buttons, absolute, in.x, in.y, in.time_ns});
+  if (g_pending_mouse_reports.size() == kPendingMouseReports) {
+    auto discard = std::find_if(g_pending_mouse_reports.begin(), g_pending_mouse_reports.end(),
+                                [](const MouseReport& report) { return report.previous_buttons == report.buttons; });
+    if (discard == g_pending_mouse_reports.end()) {
+      if (previous == buttons) return;
+      discard = g_pending_mouse_reports.begin();
+    }
+    g_pending_mouse_reports.erase(discard);
+  }
+  g_pending_mouse_reports.push_back({in.source, previous, buttons, absolute, wheel, in.x, in.y, in.time_ns});
 }
 
-void sync_mouse_buttons(HidService& mouse) {
+void sync_mouse_reports(HidService& mouse) {
   // Rewind each source to the first retained report, then replay the reports in order.
   // A source that disconnected while the queue was unavailable has already been removed.
   for (auto it = g_pending_mouse_reports.rbegin(); it != g_pending_mouse_reports.rend(); ++it)
-    set_pointer_buttons(true, it->source, it->previous_buttons);
+    if (!it->wheel) set_pointer_buttons(true, it->source, it->previous_buttons);
   if (!g_pointer_buttons[true].empty()) {
     const uint64_t time = g_pending_mouse_reports.empty() ? 0 : g_pending_mouse_reports.front().time_ns;
     pointer_from_host(mouse, 0.0, 0.0, time);
   }
   for (const MouseReport& report : g_pending_mouse_reports) {
-    set_pointer_buttons(true, report.source, report.buttons);
-    pointer_from_host(mouse, report.x, report.y, report.time_ns, report.absolute);
+    if (report.wheel) {
+      wheel_from_host(mouse, report.y, report.x);
+    } else {
+      set_pointer_buttons(true, report.source, report.buttons);
+      pointer_from_host(mouse, report.x, report.y, report.time_ns, report.absolute);
+    }
   }
   g_pending_mouse_reports.clear();
 }
@@ -2635,16 +2650,21 @@ void input_from_host(const hostlink::Input& in) {
       if (std::find(g_mouse_sources.begin(), g_mouse_sources.end(), in.source) == g_mouse_sources.end()) return;
       const uint32_t buttons = in.a & kPointerButtonMask;
       const uint32_t previous = set_pointer_buttons(true, in.source, buttons);
-      if (!p) queue_mouse_report(in, previous, buttons, absolute);
+      if (!p) queue_mouse_report(in, previous, buttons);
     } else if (p) {
       set_pointer_buttons(false, in.source, in.a & kPointerButtonMask);
     }
     if (p) pointer_from_host(*p, in.x, in.y, in.time_ns, absolute);
   } else if (in.kind == hostlink::Input::kWheel) {
+    const bool mouse = (in.b & hostlink::kPointerMouse) && g_mouse_nodes[1] >= 0;
+    if (mouse && std::find(g_mouse_sources.begin(), g_mouse_sources.end(), in.source) == g_mouse_sources.end()) return;
     HidService* d = host_pointer(in.b);
-    if (!d && !(in.b & hostlink::kPointerMouse)) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d && (!d->mouse || std::find(g_mouse_sources.begin(), g_mouse_sources.end(), in.source) != g_mouse_sources.end()))
-      wheel_from_host(*d, in.y, in.x);
+    if (d) wheel_from_host(*d, in.y, in.x);
+    else if (mouse) queue_mouse_report(in);
+    else if (!(in.b & hostlink::kPointerMouse)) {
+      if (HidService* consumer = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
+        wheel_from_host(*consumer, in.y, in.x);
+    }
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
@@ -3222,7 +3242,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (h->notify_conn == rq.kobj_data && h->queue != queue) {
         h->queue = queue;
-        sync_mouse_buttons(*h);
+        sync_mouse_reports(*h);
       }
       out.u64(reinterpret_cast<uint64_t>(queue));
       out.u64(kHidQueueBytes);
@@ -3249,7 +3269,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           h->queue = c.mouse_queue;
           h->notify_conn = port ? rq.kobj_data : UINT64_MAX;
           h->notify_port = port;
-          if (new_queue && h->queue) sync_mouse_buttons(*h);
+          if (new_queue && h->queue) sync_mouse_reports(*h);
         } else {
           h->notify_port = port;
         }
@@ -3321,8 +3341,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
-        hostlink::set_input_sink(input_from_host);
-        hostlink::start();
+        hostlink::start(input_from_host);
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result

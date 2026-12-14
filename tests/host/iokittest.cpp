@@ -90,12 +90,11 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
-void start() {}
-void set_input_sink(InputSink sink) { deliver_input = sink; }
+void start(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
-void changed(bool) {}
+void changed(InputSink sink, bool) { start(sink); }
 }  // namespace hostlink
 
 namespace battery {
@@ -346,6 +345,18 @@ static bool pointer_report(const uint32_t* queue, uint32_t& offset, uint32_t mas
   return entry[1 + kButtonMaskWord] == mask && (!sender || actual_sender == sender);
 }
 
+static bool scroll_report(const uint32_t* queue, uint32_t& offset, int32_t dx, int32_t dy, uint64_t sender) {
+  constexpr uint32_t kScrollBytes = 28 + 28;
+  if (queue[2] - offset < sizeof(uint32_t) + kScrollBytes) return false;
+  const uint32_t* entry = queue + 3 + offset / sizeof(uint32_t);
+  if (entry[0] != kScrollBytes || entry[9] != 6) return false;
+  uint64_t actual_sender;
+  memcpy(&actual_sender, entry + 3, sizeof actual_sender);
+  offset += sizeof(uint32_t) + kScrollBytes;
+  return actual_sender == sender && static_cast<int32_t>(entry[12]) == dx * 65536 &&
+         static_cast<int32_t>(entry[13]) == dy * 65536;
+}
+
 static void test_touch_startup() {
   using Input = hostlink::Input;
   uint64_t pointer_conn, touch_conn;
@@ -485,6 +496,7 @@ static void test_mouse_hotplug() {
   constexpr uint32_t mouse = hostlink::kPointerMouse;
   send(Input::kMousePresent, 42, 1);
   send(Input::kPointer, 42, 4, mouse);
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 42, .b = mouse, .x = -2.f, .y = 3.f});
   send(Input::kPointer, 42, 0, mouse);
   hostlink::deliver_input({.kind = Input::kPointer, .source = 42, .a = 5,
                            .b = mouse | hostlink::kPointerAbsolute, .x = .25f, .y = .75f});
@@ -514,8 +526,9 @@ static void test_mouse_hotplug() {
     return;
   }
   uint32_t offset = 0;
-  expect("arming replays a complete click made before the mouse queue was ready",
-         pointer_report(first_queue, offset, 4, first_id) && pointer_report(first_queue, offset, 0, first_id), 1);
+  expect("arming replays a click and the intervening scroll in order",
+         pointer_report(first_queue, offset, 4, first_id) && scroll_report(first_queue, offset, -2, 3, first_id) &&
+         pointer_report(first_queue, offset, 0, first_id), 1);
   const uint32_t held_offset = offset;
   const bool got_held_report = pointer_report(first_queue, offset, 5, first_id);
   double position[2]{};
@@ -574,9 +587,12 @@ static void test_mouse_hotplug() {
   }
   send(Input::kMousePresent, 45, 1);
   send(Input::kPointer, 45, 4, mouse);
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 45, .b = mouse, .y = 9.f});
   send(Input::kPointer, 44, 2, mouse);
   send(Input::kPointer, 44, 0, mouse);
   send(Input::kDisconnected, 45);
+  for (int i = 0; i < 64; ++i)
+    hostlink::deliver_input({.kind = Input::kWheel, .source = 44, .b = mouse, .x = 1.f, .y = -4.f});
   send(Input::kPointer, 44, 1, mouse);
   const auto* second_queue = map_hid_queue(second_conn);
   if (!second_queue) {
@@ -584,9 +600,13 @@ static void test_mouse_hotplug() {
     return;
   }
   offset = 0;
-  expect("mapping replays a complete click and held buttons from the connected source",
-         pointer_report(second_queue, offset, 2, second_id) && pointer_report(second_queue, offset, 0, second_id) &&
-         pointer_report(second_queue, offset, 1, second_id) && offset == second_queue[2], 1);
+  expect("a full scroll buffer preserves both edges of an earlier click",
+         pointer_report(second_queue, offset, 2, second_id) && pointer_report(second_queue, offset, 0, second_id), 1);
+  bool scroll_ok = true;
+  for (int i = 0; i < 61 && scroll_ok; ++i)
+    scroll_ok = scroll_report(second_queue, offset, 1, -4, second_id);
+  expect("mapping replays retained scroll only from the connected source, then the held button",
+         scroll_ok && pointer_report(second_queue, offset, 1, second_id) && offset == second_queue[2], 1);
   hid_request(2816, Kobj::kIoConnect, first_conn);
   send(Input::kDisconnected, 44);
   expect("closing the retired connection leaves the replacement queue live", first_queue != second_queue &&
