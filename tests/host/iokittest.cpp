@@ -595,6 +595,33 @@ static void test_mouse_hotplug() {
          ipc::notifications == std::vector<Notification>{{publish, 100}, {terminate, 102}}, 1);
   expect("hotplug leaves the independent trackpad present", query("pointer") == trackpad &&
          registry_id(trackpad) == trackpad_id, 1);
+
+  expect("termination iterator reports the second mouse", next(terminate) != 0, 1);
+  expect("termination iterator is ready for the next removal", next(terminate), 0);
+  // A panel process that dies leaves the registry in the arena but loses its connections.
+  pid_t panel = fork();
+  if (panel == 0) {
+    iokit::reset_after_fork();
+    send(Input::kMousePresent, 46, 1);
+    _exit(0);
+  }
+  int status = 0;
+  if (panel < 0 || waitpid(panel, &status, 0) != panel || status != 0) {
+    expect("old panel process published a mouse and exited", 0, 1);
+    return;
+  }
+  const uint32_t stale = query("mouse"), stale_provider = query("mouse-device");
+  expect("mouse publication outlives the old panel process", stale && stale_provider, 1);
+  ipc::notifications.clear();
+  send(Input::kDisconnected, 46);
+  expect("unrelated disconnect leaves the shared mouse published", query("mouse") == stale &&
+         ipc::notifications.empty(), 1);
+  send(Input::kMousePresent, 47, 0);
+  send(Input::kMousePresent, 47, 0);
+  expect("first absence report after restart hides the mouse and sends one termination",
+         query("mouse") == 0 && ipc::notifications == std::vector<Notification>{{terminate, 102}}, 1);
+  expect("restart termination identifies the stale provider", next(terminate), stale_provider);
+  expect("restart termination iterator drains", next(terminate), 0);
 }
 
 int main() {

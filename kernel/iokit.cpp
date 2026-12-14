@@ -2475,7 +2475,13 @@ void report_mouse_source(int source, bool present, uint64_t time_ns) {
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kMousePresent) {
-    if (g_mouse_nodes[1] >= 0) report_mouse_source(in.source, in.a != 0, in.time_ns);
+    if (g_mouse_nodes[1] < 0) return;
+    if (!in.a && g_mouse_sources.empty()) {
+      // A restarted panel server can inherit a published mouse without its old connections.
+      mouse_presence(false);
+    } else {
+      report_mouse_source(in.source, in.a != 0, in.time_ns);
+    }
     return;
   }
   if (in.kind == hostlink::Input::kDisconnected) {
