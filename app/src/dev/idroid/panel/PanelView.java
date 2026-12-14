@@ -12,6 +12,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -19,6 +20,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.SparseBooleanArray;
+import android.util.SparseIntArray;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
@@ -191,11 +194,34 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
     /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
+    // Guarded by lock. Only devices with held buttons or an unfinished splash press need entries.
+    private final SparseIntArray mouseButtons = new SparseIntArray();
+    private final SparseIntArray trackpadButtons = new SparseIntArray();
+    private final SparseBooleanArray mouseSplashPresses = new SparseBooleanArray();
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
-    private int mouseButtons;
-    private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
     private volatile boolean naturalScroll;
+    private int lastMouseFlags;
+    private final InputManager inputManager;
+    private final InputManager.InputDeviceListener mouseDevices = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { reportMousePresence(); }
+        @Override public void onInputDeviceChanged(int id) {
+            int previous = mouseFlags(inputManager.getInputDevice(id)) ^ PanelLink.POINTER_MOUSE;
+            synchronized (lock) {
+                releasePointer(id, previous, SystemClock.uptimeMillis() * 1000000L);
+            }
+            reportMousePresence();
+        }
+        @Override public void onInputDeviceRemoved(int id) {
+            synchronized (lock) {
+                long now = SystemClock.uptimeMillis() * 1000000L;
+                releasePointer(id, PanelLink.POINTER_MOUSE, now);
+                releasePointer(id, 0, now);
+                mouseSplashPresses.delete(id);
+            }
+            reportMousePresence();
+        }
+    };
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
      * this boot's own, and the layer shows the panel. The count is the process's and never goes
@@ -225,6 +251,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        inputManager = mac ? context.getSystemService(InputManager.class) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
@@ -250,6 +277,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             macTouchPrefs.registerOnSharedPreferenceChangeListener(macTouchChanged);
             refreshMacTouchMode();
         }
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(mouseDevices, null);
+            reportMousePresence();
+        }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         int hz = requestedHz;
@@ -259,6 +290,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onDetachedFromWindow() {
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(mouseDevices);
+            releasePointers(SystemClock.uptimeMillis() * 1000000L);
+        }
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -290,6 +325,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void setLink(PanelLink link) {
         synchronized (lock) { this.link = link; }
+        reportMousePresence();
         onConnection(link, false);
     }
 
@@ -589,13 +625,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void cancelTouches() {
         long now = SystemClock.uptimeMillis() * 1000000L;
         cancelContacts(now);
-        if (link == null) return;
-        mouseHasLast = false;
-        mouseSplashPress = false;
-        if (mouseButtons != 0) {
-            mouseButtons = 0;
-            link.pointer(now, 0, 0, 0f, 0f);
-        }
+        releasePointers(now);
     }
 
     /** The panel's rectangle in this view, and how many of this screen's pixels one of its own is. */
@@ -1123,14 +1153,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             connected = isConnected;
             connectedAt = now;
             if (wasUp) downSince = now;
+            if (!isConnected) {
+                java.util.Arrays.fill(pointerOfFinger, -1);
+                clearPointerState();
+            }
         }
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
-        if (!isConnected) {
-            java.util.Arrays.fill(pointerOfFinger, -1);
-            mouseHasLast = false;
-            mouseButtons = 0;
-            mouseSplashPress = false;
-        }
         draw();
         post(this::keepMoving);
         refreshControls();
@@ -1448,80 +1476,130 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return mask;
     }
 
+    private static boolean isExternalMouse(InputDevice device) {
+        return device != null && !device.isVirtual() && device.supportsSource(InputDevice.SOURCE_MOUSE)
+                && !device.supportsSource(InputDevice.SOURCE_TOUCHPAD)
+                && (Build.VERSION.SDK_INT < 29 || device.isExternal());
+    }
+
+    private void reportMousePresence() {
+        if (link == null || inputManager == null) return;
+        for (int id : inputManager.getInputDeviceIds()) {
+            if (isExternalMouse(inputManager.getInputDevice(id))) {
+                link.mousePresent(true);
+                return;
+            }
+        }
+        link.mousePresent(false);
+    }
+
+    private static int mouseFlags(InputDevice device) {
+        return isExternalMouse(device) ? PanelLink.POINTER_MOUSE : 0;
+    }
+
+    private SparseIntArray pointerButtons(int flags) {
+        return flags == PanelLink.POINTER_MOUSE ? mouseButtons : trackpadButtons;
+    }
+
+    private static int combinedButtons(SparseIntArray buttons) {
+        int mask = 0;
+        for (int i = 0; i < buttons.size(); i++) mask |= buttons.valueAt(i);
+        return mask;
+    }
+
+    private void releasePointer(int device, int flags, long nanos) {
+        SparseIntArray buttons = pointerButtons(flags);
+        int held = buttons.get(device);
+        if (held == 0) return;
+        buttons.delete(device);
+        int remaining = combinedButtons(buttons);
+        if (link != null && (held & ~remaining) != 0) link.pointer(nanos, remaining, flags, 0f, 0f);
+    }
+
+    private void clearPointerState() {
+        mouseButtons.clear();
+        trackpadButtons.clear();
+        mouseSplashPresses.clear();
+        mouseHasLast = false;
+    }
+
+    void releasePointers() {
+        releasePointers(SystemClock.uptimeMillis() * 1000000L);
+    }
+
+    private void releasePointers(long nanos) {
+        synchronized (lock) {
+            if (link != null) {
+                if (mouseButtons.size() != 0) link.pointer(nanos, 0, PanelLink.POINTER_MOUSE, 0f, 0f);
+                if (trackpadButtons.size() != 0) link.pointer(nanos, 0, 0, 0f, 0f);
+            }
+            clearPointerState();
+        }
+    }
+
     /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
         if (!mac || link == null || !isMouseEvent(e)) return false;
         int action = e.getActionMasked();
+        int device = e.getDeviceId();
+        int flags = mouseFlags(e.getDevice());
+        boolean hover = action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_HOVER_EXIT;
+        boolean up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
         synchronized (lock) {
             if (splashStart != 0) {
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
                     splashFade = SystemClock.uptimeMillis();
                     post(this::keepMoving);
                 }
-                // A press that ends while the splash still shows is over: the desktop's next
-                // press is its own, even with no hover between them.
-                if (action == MotionEvent.ACTION_DOWN) mouseSplashPress = true;
-                else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) mouseSplashPress = false;
+                if (action == MotionEvent.ACTION_DOWN) mouseSplashPresses.put(device, true);
+                else if (up) mouseSplashPresses.delete(device);
                 return true;
             }
-        }
-        if (mouseSplashPress) {
-            // The press began on the splash: held through the fade, its moves and release are
-            // not the desktop's (a click or drag there nobody aimed). Hover means it has ended.
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                mouseSplashPress = false;
+            if (mouseSplashPresses.get(device)) {
+                // Swallow the remainder of this device's press from the splash screen.
+                if (up || hover) mouseSplashPresses.delete(device);
+                if (!hover && action != MotionEvent.ACTION_SCROLL) return true;
+            }
+            if (action == MotionEvent.ACTION_SCROLL) {
+                float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                if (vy != 0f || hx != 0f) {
+                    float sign = naturalScroll ? -1f : 1f;
+                    link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign, flags);
+                }
                 return true;
             }
-            if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE
-                    || action == MotionEvent.ACTION_HOVER_EXIT) {
-                mouseSplashPress = false;
-            } else if (action != MotionEvent.ACTION_SCROLL) {
+            if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_CANCEL) {
+                mouseHasLast = false;
+                // Android can cancel the current pointer stream when another mouse moves.
+                // Buttons stay held until a report, device removal, or loss of panel focus.
                 return true;
             }
-        }
-        if (action == MotionEvent.ACTION_SCROLL) {
-            float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
-            float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
-            if (vy != 0f || hx != 0f) {
-                float sign = naturalScroll ? -1f : 1f;
-                link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign);
-            }
-            return true;
-        }
-        if (action == MotionEvent.ACTION_HOVER_EXIT) {
-            mouseHasLast = false;
-            return true;
-        }
-        if (action == MotionEvent.ACTION_CANCEL) {
-            mouseHasLast = false;
-            if (mouseButtons != 0) {
-                mouseButtons = 0;
-                link.pointer(timeOf(e), 0, 0, 0f, 0f);
-            }
-            return true;
-        }
-        float x = e.getX(), y = e.getY();
-        int buttons = mouseButtonMask(e);
-        float nx, ny;
-        synchronized (lock) {
+            float nx, ny;
             if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
-                nx = (x - screen.left) / screen.width();
-                ny = (y - screen.top) / screen.height();
+                nx = (e.getX() - screen.left) / screen.width();
+                ny = (e.getY() - screen.top) / screen.height();
             } else if (viewW > 0 && viewH > 0) {
-                nx = x / viewW;
-                ny = y / viewH;
+                nx = e.getX() / viewW;
+                ny = e.getY() / viewH;
             } else {
                 return true;
             }
-        }
-        nx = Math.max(0f, Math.min(1f, nx));
-        ny = Math.max(0f, Math.min(1f, ny));
-        if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
-            mouseLastX = nx;
-            mouseLastY = ny;
-            mouseHasLast = true;
-            mouseButtons = buttons;
-            link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
+            nx = Math.max(0f, Math.min(1f, nx));
+            ny = Math.max(0f, Math.min(1f, ny));
+            SparseIntArray held = pointerButtons(flags);
+            int buttons = mouseButtonMask(e);
+            if (!mouseHasLast || flags != lastMouseFlags || nx != mouseLastX || ny != mouseLastY
+                    || buttons != held.get(device)) {
+                mouseLastX = nx;
+                mouseLastY = ny;
+                mouseHasLast = true;
+                lastMouseFlags = flags;
+                if (buttons != 0) held.put(device, buttons);
+                else held.delete(device);
+                link.pointer(timeOf(e), combinedButtons(held), flags | PanelLink.POINTER_ABSOLUTE, nx, ny);
+            }
         }
         return true;
     }
@@ -1530,11 +1608,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onGenericMotionEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_SCROLL
+                || action == MotionEvent.ACTION_BUTTON_PRESS
+                || action == MotionEvent.ACTION_BUTTON_RELEASE
                 || action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_MOVE
-                || action == MotionEvent.ACTION_HOVER_EXIT
-                || action == MotionEvent.ACTION_BUTTON_PRESS
-                || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+                || action == MotionEvent.ACTION_HOVER_EXIT) {
             if (handleMouseEvent(e, getWidth(), getHeight())) return true;
         }
         return super.onGenericMotionEvent(e);
