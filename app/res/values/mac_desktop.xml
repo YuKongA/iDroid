@@ -1,7 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
-    <string name="mac_key_caps_lock" translatable="false">Caps Lock</string>
-
     <string name="mac_desktop_title">Desktop on a computer</string>
     <string name="mac_desktop_summary_off">Use macOS full-screen on a computer via scrcpy or external display</string>
     <string name="mac_desktop_summary_on">Ready · %1$s</string>
