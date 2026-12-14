@@ -2098,7 +2098,7 @@ void input_from_host(const hostlink::Input& in) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
     if (d) {
-      if (in.a >= 5) return;
+      if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
         // A new panel may already be taking input while the old connection is closing.
@@ -2106,9 +2106,16 @@ void input_from_host(const hostlink::Input& in) {
         f.source = in.source;
       } else if (f.source != in.source) return;
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
-    } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+    } else {
+      if (in.kind == hostlink::Input::kTouch) {
+        // The registry, not client open order, decides whether direct touches can fall back.
+        // Otherwise a down can reach the trackpad and its up be lost to the touchscreen.
+        static const int touchscreen = hid_node_of(kUsagePageDigitizer, kUsageTouchScreen);
+        if (touchscreen >= 0) return;
+      }
+      HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
       // Relative trackpad: tap-to-click, drag, two-finger right-click and scroll.
-      if (in.a > 1) return;
+      if (!p || in.a > 1) return;
       const uint32_t fi = in.a;
       const float cx = in.x < 0 ? 0 : in.x > 1 ? 1 : in.x;
       const float cy = in.y < 0 ? 0 : in.y > 1 ? 1 : in.y;
