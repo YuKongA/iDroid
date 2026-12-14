@@ -294,6 +294,20 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, nil),
 		hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil),
 	)
+	// The panel link supplies a virtual mouse, separate from the touch-as-trackpad service.
+	// Settings detects a standard mouse by its HID usage and mouse acceleration type.
+	services = append(services, hidService(id, "mouse", "iDroid Mouse", 0x01, 0x02, vDict{
+		{"Built-In", vBool(false)}, {"Transport", vStr("Virtual")},
+		{"Manufacturer", vStr("iDroid")}, {"VendorID", vNum(0)},
+		{"HIDPointerAccelerationType", vStr("HIDMouseAcceleration")},
+		{"HIDScrollAccelerationType", vStr("HIDMouseScrollAcceleration")},
+		{"HIDPointerButtonCount", vNum(3)}, {"HIDPointerResolution", vNum(400 << 16)},
+		{"HIDScrollResolution", vNum(9 << 16)},
+		{"DeviceUsagePairs", vArray{
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(2)}},
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(1)}},
+		}},
+	}))
 
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
@@ -663,6 +677,7 @@ var macCoreAgents = map[string]bool{
 	"com.apple.talagent":                                   true,
 	"com.apple.coreservices.uiagent":                       true,
 	"com.apple.coreservices.sharedfilelistd":               true,
+	"com.apple.systemsettingsagent":                        true, // Detects input devices for System Settings.
 	"com.apple.lsd":                                        true,
 	"com.apple.tccd":                                       true,
 	"com.apple.trustd.agent":                               true,
@@ -782,7 +797,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-4\n"
+const macLaunchdPruneVersion = "mac-5\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.

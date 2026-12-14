@@ -190,7 +190,7 @@ static void putCStr(std::string& o, const char* x) {
 }
 
 static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std::string* payload = nullptr,
-                   mig::Kobj kind = mig::Kobj::kIoObject) {
+                   mig::Kobj kind = mig::Kobj::kIoObject, uint32_t* port = nullptr) {
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
@@ -199,6 +199,7 @@ static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
   if (payload) payload->assign(out.payload.begin(), out.payload.end());
+  if (port) *port = out.ports.empty() ? UINT32_MAX : out.ports.front();
   return out.ret;
 }
 
@@ -240,8 +241,8 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A registry of two entries: the root and one service with a number, a bool, a string
-  // and data property.
+  auto usage = [](int id) { return Val::dictOf({{"DeviceUsagePage", Val(1)}, {"DeviceUsage", Val(id)}}); };
+  // The root, a service for property tests, and a mouse exposing two HID usages.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -257,6 +258,15 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val mouse = Val::dictOf({
+      {"name", Val("mouse")},
+      {"class", Val("IOHIDEventService")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(3)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({{"DeviceUsagePairs", Val::arrOf({usage(2), usage(1)})}})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -264,7 +274,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service})},
+      {"children", Val::arrOf({service, mouse})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -308,6 +318,32 @@ int main() {
   putCStr(text, "Text");
   put32(text, 2);
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
+
+  auto matchMouse = [&](std::vector<Val> pairs) {
+    std::string matching("\xd3\0\0\0", 4);
+    encode(Val::dictOf({{"IOProviderClass", Val("IOHIDEventService")},
+                        {"DeviceUsagePairs", Val::arrOf(std::move(pairs))}}), true, matching);
+    std::string inband;
+    put32(inband, matching.size());
+    inband += matching;
+    int ret = ask(2882, 2, inband, &payload);
+    return ret ? ret : static_cast<int>(u32At(payload, 0));
+  };
+  expect("mouse matches its secondary Pointer usage", matchMouse({usage(1)}), 1);
+  expect("mouse does not match Keyboard", matchMouse({usage(6)}), 0);
+  expect("mouse matches one of the requested usages", matchMouse({usage(6), usage(2)}), 1);
+
+  std::string missingClass;
+  const char* missingXml = "<dict><key>IOProviderClass</key><string>BNBMouseDevice</string></dict>";
+  putCStr(missingClass, missingXml);
+  uint32_t port;
+  expect("get_matching_services accepts an absent class", ask(2804, 0, missingClass, nullptr, mig::Kobj::kIoMain, &port), 0);
+  expect("get_matching_services returns a null iterator for an absent class", port, 0);
+  std::string notify;
+  putCStr(notify, "IOServiceFirstMatch");
+  notify += missingClass;
+  expect("notification accepts an absent class", ask(2849, 0, notify, nullptr, mig::Kobj::kIoMain, &port), 0);
+  expect("notification keeps its iterator even without current matches", port != 0 && port != UINT32_MAX, 1);
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

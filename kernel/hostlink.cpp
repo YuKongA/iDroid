@@ -155,6 +155,7 @@ void* touch_main(void* arg) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
       memcpy(&in.x, &w[1], 4);
+      in.b = w[2];
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;

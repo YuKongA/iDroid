@@ -25,9 +25,9 @@
 //     times. 0, and a client that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
-//     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
-//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
-//     zeros;
+//     absolute 0..1 across panel, otherwise relative panel pixels; bit 1: mouse), f32 x, f32 y;
+//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx,
+//     u32 flags (bit 1: mouse), u32 0;
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -84,10 +84,12 @@ extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
 inline constexpr int kSensors = 5;
 
+inline constexpr uint32_t kPointerAbsolute = 1, kPointerMouse = 2;
+
 struct Input {
   enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer/wheel: buttons, flags
   float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
   uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)

@@ -11,6 +11,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -186,8 +187,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
-    private int mouseButtons;
+    private int mouseButtons, mouseFlags;
+    private int mouseDeviceId = -1;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
+    private final InputManager inputManager;
+    private final InputManager.InputDeviceListener mouseDevices = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { }
+        @Override public void onInputDeviceChanged(int id) { }
+        @Override public void onInputDeviceRemoved(int id) {
+            if (id == mouseDeviceId) releaseMouse(SystemClock.uptimeMillis() * 1000000L);
+        }
+    };
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
      * this boot's own, and the layer shows the panel. The count is the process's and never goes
@@ -216,6 +226,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         Device device = Device.current(context);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        inputManager = mac ? context.getSystemService(InputManager.class) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             int[] geom = Device.macPanelGeometry(context);
@@ -235,6 +246,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (inputManager != null) inputManager.registerInputDeviceListener(mouseDevices, null);
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         int hz = requestedHz;
@@ -243,6 +255,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(mouseDevices);
+            releaseMouse(SystemClock.uptimeMillis() * 1000000L);
+        }
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -538,12 +554,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f]);
             pointerOfFinger[f] = -1;
         }
-        mouseHasLast = false;
-        mouseSplashPress = false;
-        if (mouseButtons != 0) {
-            mouseButtons = 0;
-            link.pointer(now, 0, 0, 0f, 0f);
-        }
+        releaseMouse(now);
         if (waking) {
             waking = false;
             refreshControls();
@@ -1060,6 +1071,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             mouseHasLast = false;
             mouseButtons = 0;
             mouseSplashPress = false;
+            mouseDeviceId = -1;
         }
         draw();
         post(this::keepMoving);
@@ -1334,10 +1346,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return mask;
     }
 
+    private void releaseMouse(long nanos) {
+        if (mouseButtons != 0 && link != null) link.pointer(nanos, 0, mouseFlags, 0f, 0f);
+        mouseButtons = 0;
+        mouseHasLast = false;
+        mouseSplashPress = false;
+        mouseDeviceId = -1;
+    }
+
     /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
         if (!mac || link == null || !isMouseEvent(e)) return false;
         int action = e.getActionMasked();
+        int flags = e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                ? PanelLink.POINTER_MOUSE : 0;
+        if (e.getDeviceId() != mouseDeviceId || flags != mouseFlags) {
+            releaseMouse(timeOf(e));
+            mouseDeviceId = e.getDeviceId();
+            mouseFlags = flags;
+        }
         synchronized (lock) {
             if (splashStart != 0) {
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
@@ -1368,7 +1395,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_SCROLL) {
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
             float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
-            if (vy != 0f || hx != 0f) link.wheel(vy * 3.0f, -hx * 3.0f);
+            if (vy != 0f || hx != 0f) link.wheel(vy * 3.0f, -hx * 3.0f, flags);
             return true;
         }
         if (action == MotionEvent.ACTION_HOVER_EXIT) {
@@ -1376,11 +1403,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         if (action == MotionEvent.ACTION_CANCEL) {
-            mouseHasLast = false;
-            if (mouseButtons != 0) {
-                mouseButtons = 0;
-                link.pointer(timeOf(e), 0, 0, 0f, 0f);
-            }
+            releaseMouse(timeOf(e));
             return true;
         }
         float x = e.getX(), y = e.getY();
@@ -1404,7 +1427,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             mouseLastY = ny;
             mouseHasLast = true;
             mouseButtons = buttons;
-            link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
+            link.pointer(timeOf(e), buttons, flags | PanelLink.POINTER_ABSOLUTE, nx, ny);
         }
         return true;
     }
@@ -1413,6 +1436,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onGenericMotionEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_SCROLL
+                || action == MotionEvent.ACTION_BUTTON_PRESS
+                || action == MotionEvent.ACTION_BUTTON_RELEASE
                 || action == MotionEvent.ACTION_HOVER_ENTER
                 || action == MotionEvent.ACTION_HOVER_MOVE
                 || action == MotionEvent.ACTION_HOVER_EXIT) {

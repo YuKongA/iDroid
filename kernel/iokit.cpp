@@ -1027,6 +1027,18 @@ bool prop_match(const Value& props, const Value& want) {
   return true;
 }
 
+// IOHIDFamily matches DeviceUsagePairs as alternatives, not as an exact array.
+// A standard mouse advertises both Mouse and Pointer; Settings subscribes to Pointer.
+bool hid_usage_pairs_match(const Value& have, const Value& want) {
+  if (want.t != Value::kArray || have.t != Value::kArray) return false;
+  for (const auto& requested : want.arr) {
+    if (requested.t != Value::kDict) continue;
+    for (const auto& advertised : have.arr)
+      if (advertised.t == Value::kDict && prop_match(advertised, requested)) return true;
+  }
+  return false;
+}
+
 bool matches(int i, const Value& m) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
@@ -1081,7 +1093,13 @@ bool matches(int i, const Value& m) {
     if (kv.first == "IOLocationMatch") return false;
     const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
     const Value* have = props.get(key);
-    if (!have || !equal(*have, kv.second)) return false;
+    if (!have) return false;
+    if (kv.first == "DeviceUsagePairs" && (conforms(n, "IOHIDEventService") || conforms(n, "IOHIDDevice") ||
+                                         conforms(n, "IOHIDInterface"))) {
+      if (!hid_usage_pairs_match(*have, kv.second)) return false;
+    } else if (!equal(*have, kv.second)) {
+      return false;
+    }
   }
   return true;
 }
@@ -1526,6 +1544,8 @@ struct HidService {
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
+  int pointer_source = -1;      // the connection holding direct pointer buttons, if any
+  bool mouse = false;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1538,8 +1558,6 @@ struct {
   float start_x, start_y, last_x[2], last_y[2];
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
-uint32_t g_pointer_buttons = 0;
-int g_pointer_source = -1;
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1547,16 +1565,23 @@ HidService* hid_service(int node) {
     if (h.node == node) return &h;
   HidService h;
   h.node = node;
+  h.mouse = g_nodes[node].name == "mouse";
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
   return &g_hid.back();
 }
 
-HidService* hid_service_for(uint32_t page, uint32_t usage) {
+HidService* hid_service_for(uint32_t page, uint32_t usage, bool mouse = false) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage) return &h;
+    if (h.usage_page == page && h.usage == usage && h.mouse == mouse) return &h;
   return nullptr;
+}
+
+HidService* host_pointer(uint32_t flags) {
+  if (flags & hostlink::kPointerMouse)
+    if (auto* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer, true)) return d;
+  return hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
 }
 
 uint64_t now_ns() {
@@ -1999,12 +2024,16 @@ void motion_properties(int node, const Request& rq) {
 
 void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns,
                        bool absolute = false) {
+  struct Button {
+    HidEventHeader h;
+    HidButtonEventData e;
+  } __attribute__((packed));
   struct {
     HidEventHeader h;
     HidPointerEventData e;
-    HidEventHeader child;
-    HidButtonEventData button;
+    Button children[3];
   } __attribute__((packed)) q{};
+  button_mask &= 7;
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = absolute ? kHidOptAbsolute : 0;
@@ -2016,31 +2045,34 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   q.e.y = absolute ? (dy < 0.0 ? 0.0 : dy > 1.0 ? 1.0 : dy) : dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
-  uint32_t changed = d.pointer_buttons ^ button_mask;
+  const uint32_t changed = d.pointer_buttons ^ button_mask;
   d.pointer_buttons = button_mask;
-  if (!changed) {
-    hid_enqueue(d, &q, sizeof q.h + sizeof q.e);
-    return;
+  // The pointer's button transitions are child events, including simultaneous releases.
+  unsigned count = 0;
+  for (unsigned i = 0; i < 3; ++i) {
+    const uint32_t bit = 1u << i;
+    if (!(changed & bit)) continue;
+    const bool down = (button_mask & bit) != 0;
+    q.children[count++].e = {sizeof(HidButtonEventData), 2, kHidOptAbsolute, 1, {},
+                            button_mask, down ? 65536u : 0u, static_cast<uint8_t>(i + 1), 1, {}, down};
   }
-  // IOHIDEvent::relativePointerEvent reports the transition as a child.
-  // The trackpad presses or releases one button at a time.
-  q.h.event_count = 2;
-  q.child = q.h;
-  q.child.options = kHidOptAbsolute;
-  q.button.size = sizeof q.button;
-  q.button.type = 2;
-  q.button.options = kHidOptAbsolute;
-  q.button.depth = 1;
-  q.button.mask = button_mask;
-  q.button.number = changed == 1 ? 1 : 2;
-  q.button.clicks = 1;
-  q.button.state = button_mask != 0;
-  q.button.pressure = q.button.state << 16;
-  hid_enqueue(d, &q, sizeof q);
+  q.h.event_count += count;
+  for (unsigned i = 0; i < count; ++i) {
+    q.children[i].h = q.h;
+    q.children[i].h.options = kHidOptAbsolute;
+  }
+  hid_enqueue(d, &q, sizeof q.h + sizeof q.e + count * sizeof(Button));
 }
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  if (in.kind == hostlink::Input::kDisconnected) {
+    for (auto& h : g_hid) {
+      if (h.pointer_source != in.source) continue;
+      h.pointer_source = -1;
+      pointer_from_host(h, 0.0, 0.0, 0, in.time_ns);
+    }
+  }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       if (in.kind == hostlink::Input::kDisconnected) {
@@ -2065,10 +2097,6 @@ void input_from_host(const hostlink::Input& in) {
         if (g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
           g_trackpad = {};
-        }
-        if (g_pointer_buttons && g_pointer_source == in.source) {
-          pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_pointer_buttons = 0;
         }
         return;
       }
@@ -2176,13 +2204,12 @@ void input_from_host(const hostlink::Input& in) {
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
-    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      g_pointer_buttons = in.a;
-      g_pointer_source = in.source;
-      pointer_from_host(*p, in.x, in.y, in.a, in.time_ns, (in.b & 1) != 0);
+    if (HidService* p = host_pointer(in.b)) {
+      p->pointer_source = (in.a & 7) ? in.source : -1;
+      pointer_from_host(*p, in.x, in.y, in.a, in.time_ns, (in.b & hostlink::kPointerAbsolute) != 0);
     }
   } else if (in.kind == hostlink::Input::kWheel) {
-    HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+    HidService* d = host_pointer(in.b);
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) wheel_from_host(*d, in.y, in.x);
   } else if (in.kind == hostlink::Input::kSensor) {
@@ -2426,8 +2453,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
-      else out.ports.push_back(iterator_port(found));
+      if (found.empty()) out.ports.push_back(0);
+      else if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found[0]));
+      else out.ports.push_back(iterator_port(std::move(found)));
       return true;
     }
     case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches

@@ -32,7 +32,7 @@ final class PanelLink {
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
-    static final int POINTER_ABSOLUTE = 1;
+    static final int POINTER_ABSOLUTE = 1, POINTER_MOUSE = 2;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     /** HID consumer page usages of the phone's buttons. */
@@ -166,11 +166,11 @@ final class PanelLink {
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
-        wheel(turn, 0f);
+        wheel(turn, 0f, 0);
     }
 
-    void wheel(float dy, float dx) {
-        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
+    void wheel(float dy, float dx, int flags) {
+        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(flags).putInt(0));
     }
 
     private static ByteBuffer packet(int magic) {

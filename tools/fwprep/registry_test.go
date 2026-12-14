@@ -390,6 +390,20 @@ func TestMacChosenSysCfgAndHousingColor(t *testing.T) {
 	if v, idx := chosen.props.get("syscfg-v2-data"); idx < 0 || !bytes.Equal([]byte(v.(vData)), wantSysCfg) {
 		t.Errorf("syscfg-v2-data = %v, want %x", v, wantSysCfg)
 	}
+	for name, builtIn := range map[string]vBool{"mouse": false, "pointer": true} {
+		n := find(reg, name)
+		if n == nil {
+			t.Errorf("macOS pointer service %q missing", name)
+			continue
+		}
+		if got, _ := n.props.get("Built-In"); got != builtIn {
+			t.Errorf("%s Built-In = %v, want %v", name, got, builtIn)
+		}
+		accel, _ := n.props.get("HIDPointerAccelerationType")
+		if (accel == vStr("HIDMouseAcceleration")) == bool(builtIn) {
+			t.Errorf("%s classified incorrectly by Mouse Settings: acceleration type %v", name, accel)
+		}
+	}
 	if got := stampFor(dt); got != macRegistryVersion {
 		t.Errorf("stampFor(Mac) = %q, want %q", got, macRegistryVersion)
 	}
@@ -454,7 +468,7 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 		}
 	}
 
-	// An existing mac-2 root also upgrades to mac-3 with AppleSmartBattery.
+	// An existing mac-2 root also gets the current registry, including AppleSmartBattery.
 	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("mac-2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
