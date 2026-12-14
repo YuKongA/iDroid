@@ -2054,7 +2054,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   for (uint32_t bit = 0; bit < kPointerButtonCount && (changed >> bit); ++bit) {
     const uint32_t mask = 1u << bit;
     if (!(changed & mask)) continue;
-    auto& button = q.children[n++].e;
+    HidButtonEventData button{};
     button.size = sizeof button;
     button.type = 2;
     button.options = kHidOptAbsolute;
@@ -2064,6 +2064,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
     button.clicks = 1;
     button.state = (button_mask & mask) != 0;
     button.pressure = button.state << 16;
+    q.children[n++].e = button;
   }
   q.h.event_count += n;
   for (uint32_t i = 0; i < n; ++i) {
