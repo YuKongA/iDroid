@@ -91,7 +91,9 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
 };
-InputSink g_sink;  // installed before starting the listener, then immutable
+// Set before starting the listener, then immutable.
+InputSink g_sink;
+uint32_t g_capabilities;
 std::atomic<bool> g_started{false};
 
 bool write_all(int fd, const void* p, size_t n) {
@@ -326,7 +328,7 @@ void* serve_client(void* arg) {
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
-      hdr[3] = kCapMousePresent;
+      hdr[3] = g_capabilities;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -1059,9 +1061,10 @@ int volume_open(bool cloexec) {
   return pair[1];
 }
 
-void start(InputSink sink) {
+void start(InputSink sink, uint32_t capabilities) {
   if (!served() || g_started.exchange(true)) return;
   g_sink = sink;
+  g_capabilities = capabilities;
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -1362,9 +1365,9 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_scanout_unlock.store(unlock);
 }
 
-void changed(InputSink sink, bool shown_by_host) {
+void changed(InputSink sink, uint32_t capabilities, bool shown_by_host) {
   if (!served()) return;
-  start(sink);
+  start(sink, capabilities);
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;

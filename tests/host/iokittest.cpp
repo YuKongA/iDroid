@@ -90,11 +90,15 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
-void start(InputSink sink) { deliver_input = sink; }
+static uint32_t panel_capabilities;
+void start(InputSink sink, uint32_t capabilities) {
+  deliver_input = sink;
+  panel_capabilities = capabilities;
+}
 void power(bool) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
-void changed(InputSink sink, bool) { start(sink); }
+void changed(InputSink sink, uint32_t capabilities, bool) { start(sink, capabilities); }
 }  // namespace hostlink
 
 namespace battery {
@@ -656,6 +660,40 @@ static void test_mouse_hotplug() {
          query("mouse") == 0 && ipc::notifications == std::vector<Notification>{{terminate, 102}}, 1);
   expect("restart termination identifies the stale provider", next(terminate), stale_provider);
   expect("restart termination iterator drains", next(terminate), 0);
+
+  const uint64_t both = subscribe("IOServicePublish",
+      "<dict><key>IONameMatch</key><array><string>mouse</string><string>mouse-device</string></array></dict>");
+  expect("two-node subscription starts empty", both && next(both) == 0, 1);
+  ipc::notifications.clear();
+  constexpr int kOutstandingLimit = 1024;  // XNU's limit is per matching object.
+  for (int i = 0; i < kOutstandingLimit + 2; ++i) {
+    send(Input::kMousePresent, 42, 1);
+    send(Input::kMousePresent, 42, 0);
+  }
+  expect("a slow subscriber receives one wakeup while its iterator is undrained",
+         std::count(ipc::notifications.begin(), ipc::notifications.end(), Notification{both, 100}), 1);
+
+  // Free one slot, then publish two nodes. Only one more object can fit.
+  expect("a saturated iterator retains the first match", next(both) != 0, 1);
+  send(Input::kMousePresent, 42, 1);
+  int retained = 0;
+  while (retained <= kOutstandingLimit && next(both) != 0) ++retained;
+  expect("a slow subscriber is capped even with two nodes per attachment", retained, kOutstandingLimit);
+  expect("a slow termination subscriber is capped too", [&] {
+    int count = 0;
+    while (count <= kOutstandingLimit && next(terminate) != 0) ++count;
+    return count;
+  }(), kOutstandingLimit);
+
+  ipc::notifications.clear();
+  send(Input::kMousePresent, 42, 0);
+  expect("a drained termination subscription receives new removal events",
+         std::count(ipc::notifications.begin(), ipc::notifications.end(), Notification{terminate, 102}), 1);
+  send(Input::kMousePresent, 42, 1);
+  expect("a drained publication subscription receives the current attachment again",
+         std::count(ipc::notifications.begin(), ipc::notifications.end(), Notification{both, 100}) == 1 &&
+         next(both) == query("mouse-device") && next(both) == query("mouse") && next(both) == 0, 1);
+  send(Input::kMousePresent, 42, 0);
 }
 
 int main() {
@@ -719,21 +757,39 @@ int main() {
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2),
-                               hid_node("touchscreen", 4, 0xD, 4), mouseDevice, camera, powerSource})},
+                               hid_node("touchscreen", 4, 0xD, 4), camera, powerSource})},
   });
-  std::string registry = std::string("\xd3\x00\x00\x00", 4);
-  encode(rootVal, true, registry);
-  if (FILE* f = fopen(file, "wb")) {
-    fwrite(registry.data(), 1, registry.size(), f);
-    fclose(f);
-  } else {
-    fprintf(stderr, "cannot write %s\n", file);
-    return 2;
-  }
+  auto write_registry = [&] {
+    FILE* f = fopen(file, "wb");
+    if (!f) {
+      fprintf(stderr, "cannot write %s\n", file);
+      return false;
+    }
+    std::string registry("\xd3\x00\x00\x00", 4);
+    encode(rootVal, true, registry);
+    const bool written = fwrite(registry.data(), 1, registry.size(), f) == registry.size();
+    return fclose(f) == 0 && written;
+  };
+  if (!write_registry()) return 2;
 
   shm::init();
   iokit::init();
   path::set_root(root);
+
+  // A root left on the old registry still opens the trackpad without advertising a mouse.
+  pid_t legacy = fork();
+  if (legacy == 0) {
+    uint64_t conn;
+    const bool opened = open_hid_service(2, conn);
+    _exit(opened && hostlink::deliver_input && hostlink::panel_capabilities == 0 ? 0 : 1);
+  }
+  int legacy_status = 0;
+  expect("old registry keeps the panel on the legacy pointer protocol",
+         legacy > 0 && waitpid(legacy, &legacy_status, 0) == legacy && legacy_status == 0, 1);
+
+  auto& children = rootVal.dict.back().second.arr;
+  children.insert(children.begin() + 3, std::move(mouseDevice));
+  if (!write_registry()) return 2;
 
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.
@@ -792,6 +848,8 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  expect("registry with a mouse advertises its capability before attachment",
+         hostlink::panel_capabilities, hostlink::kCapMousePresent);
 
   auto matchMouse = [&](std::vector<Val> pairs) {
     std::string matching("\xd3\0\0\0", 4);

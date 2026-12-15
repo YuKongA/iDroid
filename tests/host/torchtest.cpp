@@ -463,7 +463,7 @@ static void capture_panel_report(const hostlink::Input& input) {
   }
 }
 
-static void test_framebuffer_first_panel_input() {
+static void test_framebuffer_first_panel_input(uint32_t capabilities) {
   sockaddr_in addr{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
   socklen_t len = sizeof addr;
   int reservation = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -476,7 +476,7 @@ static void test_framebuffer_first_panel_input() {
   if (pipe(reports) != 0) fatal("torchtest: cannot capture panel reports");
   panel_reports = reports[1];
   unsetenv("IDROID_PANEL_BIND");
-  hostlink::changed(capture_panel_report);
+  hostlink::changed(capture_panel_report, capabilities);
 
   int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) fatal("torchtest: cannot open panel test client");
@@ -491,16 +491,17 @@ static void test_framebuffer_first_panel_input() {
   timeval timeout{1, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
   uint32_t hello[4];
-  if (connected && recv(fd, hello, sizeof hello, MSG_WAITALL) == sizeof hello &&
-      hello[0] == 0x57504449 /* IDPW */ && (hello[3] & hostlink::kCapMousePresent)) {
+  const bool negotiated = connected && recv(fd, hello, sizeof hello, MSG_WAITALL) == sizeof hello &&
+                          hello[0] == 0x57504449 /* IDPW */ && hello[3] == capabilities;
+  check(negotiated, capabilities ? "framebuffer-first panel advertises mouse capability"
+                                 : "framebuffer-first panel leaves the legacy capability word clear");
+  if (negotiated && (capabilities & hostlink::kCapMousePresent)) {
     const uint32_t presence[5] = {0x534d4449 /* IDMS */, 1, 0, 0, 0};
     pollfd pfd{reports[0], POLLIN, 0};
     uint8_t present;
     check(send(fd, presence, sizeof presence, MSG_NOSIGNAL) == sizeof presence &&
               poll(&pfd, 1, 1000) > 0 && read(reports[0], &present, sizeof present) == sizeof present && present,
           "first mouse presence reaches the sink without opening a HID client");
-  } else {
-    check(false, "framebuffer-first panel advertises mouse capability");
   }
   close(fd);
   close(reports[0]);
@@ -508,6 +509,16 @@ static void test_framebuffer_first_panel_input() {
 }
 
 int main() {
+  // Each listener lasts for the lifetime of its process.
+  pid_t legacy = fork();
+  if (legacy == 0) {
+    test_framebuffer_first_panel_input(0);
+    _exit(failures != 0);
+  }
+  int status = 0;
+  check(legacy > 0 && waitpid(legacy, &status, 0) == legacy && status == 0,
+        "legacy capability handshake succeeds");
+
   shm::init();
   torch::init();
   test_status_capability_across_disconnect();
@@ -515,7 +526,7 @@ int main() {
   test_owner_watch_without_pidfd();
   test_inherited_descriptor_writes();
   test_wronly_packet_mode();
-  test_framebuffer_first_panel_input();
+  test_framebuffer_first_panel_input(hostlink::kCapMousePresent);
   if (failures != 0) {
     fprintf(stderr, "%d torchtest failure(s)\n", failures);
     return 1;

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -490,6 +491,12 @@ Lock g_load_lock;
 constexpr unsigned kMouseNodes = 2;
 int g_mouse_nodes[kMouseNodes] = {-1, -1};
 constexpr uint64_t kMouseIterator = 1ull << 63;
+// XNU's IOServiceUserNotification caps outstanding matches at 1024 per registration.
+constexpr size_t kMaxOutstandingMouseMatches = 1024;
+
+uint32_t panel_capabilities() {
+  return g_mouse_nodes[1] >= 0 ? hostlink::kCapMousePresent : 0;
+}
 // IOKit/OSMessageNotification.h and IOKit/IOMessage.h: matching wakeups carry the
 // iterator as the reply port, interest messages also carry their provider.
 enum : uint32_t { kIOPublish = 100, kIOMatched = 101, kIOTerminated = 102, kIOInterest = 160 };
@@ -507,6 +514,7 @@ struct MouseNotice {
   bool armed;
   MouseMatch* first;
   MouseMatch* last;
+  size_t queued;  // unconsumed mouse objects, excluding the initial static matches
   int* initial;
   size_t remaining;
 };
@@ -1279,9 +1287,12 @@ std::vector<int> match_all(const Value& m, uint32_t publication) {
 }
 
 void queue_mouse_match(MouseNotice& notice, uint32_t publication) {
+  const size_t available = kMaxOutstandingMouseMatches - notice.remaining - notice.queued;
+  if (!available) return;
   auto* match = shm::make<MouseMatch>();
   match->publication = publication;
-  match->nodes = notice.nodes;
+  match->nodes = available == 1 ? 1u << std::countr_zero(notice.nodes) : notice.nodes;
+  notice.queued += std::popcount(match->nodes);
   if (notice.last) notice.last->next = match;
   else notice.first = match;
   notice.last = match;
@@ -1358,6 +1369,7 @@ uint64_t next_mouse_match(uint64_t iterator) {
         if (!(match->nodes & bit)) continue;
         const uint64_t object = registry_object(g_mouse_nodes[i], match->publication);
         match->nodes &= ~bit;
+        --n->queued;
         if (!match->nodes) pop_mouse_match(*n);
         return object;
       }
@@ -1381,9 +1393,9 @@ void add_mouse_notice(uint64_t key, uint64_t iterator, uint32_t type, const uint
     const uint32_t state = g_mouse->state.load(std::memory_order_relaxed);
     if (state & 1) queue_mouse_match(*n, state);
     if (!initial.empty()) {
-      n->remaining = initial.size();
+      n->remaining = std::min(initial.size(), kMaxOutstandingMouseMatches - n->queued);
       n->initial = shm::make<int>(n->remaining);
-      std::reverse_copy(initial.begin(), initial.end(), n->initial);
+      std::reverse_copy(initial.begin(), initial.begin() + n->remaining, n->initial);
     }
   }
   n->next = g_mouse->notices;
@@ -1607,7 +1619,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed(input_from_host);
+  if (!on_host) hostlink::changed(input_from_host, panel_capabilities());
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1690,7 +1702,7 @@ void* show_swaps(void*) {
           // of the panel link that takes those: a tool's screenshot.)
           settle = false;
           hold.unlock();
-          hostlink::changed(input_from_host, g_front_on_host.load());
+          hostlink::changed(input_from_host, panel_capabilities(), g_front_on_host.load());
           hold.lock();
         }
       }
@@ -2575,7 +2587,7 @@ void sync_mouse_reports(HidService& mouse) {
   g_pending_mouse_reports.clear();
 }
 
-void report_mouse_source(int source, bool present, uint64_t time_ns) {
+void report_mouse_source(int source, bool present) {
   auto it = std::find(g_mouse_sources.begin(), g_mouse_sources.end(), source);
   if (present) {
     if (it != g_mouse_sources.end()) return;
@@ -2587,7 +2599,7 @@ void report_mouse_source(int source, bool present, uint64_t time_ns) {
   g_mouse_sources.erase(it);
   std::erase_if(g_pending_mouse_reports, [source](const MouseReport& report) { return report.source == source; });
   if (set_pointer_buttons(true, source, 0)) {
-    if (HidService* mouse = host_pointer(true)) pointer_from_host(*mouse, 0.0, 0.0, time_ns);
+    if (HidService* mouse = host_pointer(true)) pointer_from_host(*mouse, 0.0, 0.0, 0);
   }
   if (g_mouse_sources.empty()) mouse_presence(false);
 }
@@ -2625,12 +2637,12 @@ void input_from_host(const hostlink::Input& in) {
       // A restarted panel server can inherit a published mouse without its old connections.
       mouse_presence(false);
     } else {
-      report_mouse_source(in.source, in.a != 0, in.time_ns);
+      report_mouse_source(in.source, in.a != 0);
     }
     return;
   }
   if (in.kind == hostlink::Input::kDisconnected) {
-    report_mouse_source(in.source, false, in.time_ns);
+    report_mouse_source(in.source, false);
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
       it->second.erase(in.source);
       if (it->second.empty()) {
@@ -3501,7 +3513,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
-        hostlink::start(input_from_host);
+        hostlink::start(input_from_host, panel_capabilities());
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
       out.u32(0);  // result
