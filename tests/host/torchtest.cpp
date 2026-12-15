@@ -6,8 +6,9 @@
 // 2. Simultaneous owner pidfd death + new ON command wake in TorchSession::handle_poll.
 // 3. Inherited writable /dev/idroid-torch descriptors across fork() and dup().
 // 4. O_WRONLY packet-mode (O_DIRECT) framing preserved with O_NONBLOCK.
+// 5. Framebuffer-first panel input before any HID client is opened.
+#include <arpa/inet.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -26,6 +27,7 @@
 #include "../../kernel/battery.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/pidfd.h"
+#include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/torch.h"
@@ -56,6 +58,9 @@ void report(const Report&) {}
 namespace wifi {
 void report(const Report&) {}
 }  // namespace wifi
+namespace sensors {
+void report_location(const Report&) {}
+}  // namespace sensors
 }  // namespace idroid
 
 using namespace idroid;

@@ -98,8 +98,14 @@ void changed(InputSink sink, bool) { start(sink); }
 }  // namespace hostlink
 
 namespace battery {
+bool g_enabled = false;
+int g_interest_calls = 0;
+bool enabled() { return g_enabled; }
 bool current(Report*, int64_t*) { return false; }
-uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) { return 0; }
+uint64_t add_interest(uint32_t, const uint64_t[8], uint64_t) {
+  ++g_interest_calls;
+  return 0xBEEF;
+}
 }  // namespace battery
 
 namespace wifi {
@@ -495,6 +501,12 @@ static void test_mouse_hotplug() {
   using Notification = std::pair<uint64_t, uint32_t>;
   constexpr uint32_t mouse = hostlink::kPointerMouse;
   send(Input::kMousePresent, 42, 1);
+  send(Input::kMousePresent, 48, 1);
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 42,
+                           .b = mouse | hostlink::kPointerAbsolute, .x = .125f, .y = .375f});
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 48,
+                           .b = mouse | hostlink::kPointerAbsolute, .x = .5f, .y = .5f});
+  send(Input::kDisconnected, 48);
   send(Input::kPointer, 42, 4, mouse);
   hostlink::deliver_input({.kind = Input::kWheel, .source = 42, .b = mouse, .x = -2.f, .y = 3.f});
   send(Input::kPointer, 42, 0, mouse);
@@ -526,6 +538,8 @@ static void test_mouse_hotplug() {
     return;
   }
   uint32_t offset = 0;
+  expect("disconnecting a second source preserves the first source's queued motion",
+         pointer_report(first_queue, offset, 0, first_id), 1);
   expect("arming replays a click and the intervening scroll in order",
          pointer_report(first_queue, offset, 4, first_id) && scroll_report(first_queue, offset, -2, 3, first_id) &&
          pointer_report(first_queue, offset, 0, first_id), 1);
@@ -662,7 +676,7 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A property fixture, the desktop HID services and the Camera2 bridge, in registry iterator order.
+  // The property, desktop HID, camera and battery fixtures, in registry iterator order.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -690,6 +704,13 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(7)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val powerSource = Val::dictOf({
+      {"name", Val("AppleSmartBattery")}, {"class", Val("AppleSmartBattery")}, {"id", Val(8)},
+      {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("AppleSmartBattery"), Val("IOPMPowerSource"), Val("IOService")})},
+      {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -698,7 +719,7 @@ int main() {
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2),
-                               hid_node("touchscreen", 4, 0xD, 4), mouseDevice, camera})},
+                               hid_node("touchscreen", 4, 0xD, 4), mouseDevice, camera, powerSource})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -799,6 +820,50 @@ int main() {
   expect("notification keeps its iterator even without current matches", port != 0 && port != UINT32_MAX, 1);
 
   test_mouse_hotplug();
+
+  // Battery interest registration must succeed when the battery link is enabled even
+  // before the first reading arrives (late host connection after wait_for_report timeout).
+  {
+    std::string interest;
+    const char kType[] = "IOGeneralInterest";
+    const uint32_t size = sizeof(kType);  // includes NUL
+    const uint32_t padded = (size + 3) & ~3u;
+    put32(interest, 0);
+    put32(interest, size);
+    interest.append(kType, size);
+    interest.append(padded - size, '\0');
+    put32(interest, 1);  // ref count
+    put32(interest, 0x12345678);
+    put32(interest, 0);
+
+    std::string matchBattery;
+    putCStr(matchBattery, "<dict><key>IOProviderClass</key><string>IOPMPowerSource</string></dict>");
+    const uint64_t biter = ask_port(2804, mig::Kobj::kIoObject, 0, matchBattery);
+    const uint64_t bnode = ask_port(2802, mig::Kobj::kIoIterator, biter);
+    expect("battery node found", bnode != ~0ull, 1);
+
+    mig::Request rq{};
+    rq.id = 2869;  // io_service_add_interest_notification_64
+    rq.kobj_data = bnode;
+    rq.nports = 1;
+    rq.ports[0] = 0x100;
+    rq.data = reinterpret_cast<const uint8_t*>(interest.data());
+    rq.data_size = static_cast<uint32_t>(interest.size());
+
+    battery::g_enabled = false;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outDisabled;
+    expect("battery interest disabled without report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outDisabled) && outDisabled.ret == 0 &&
+               outDisabled.reply_notifier == 0 && battery::g_interest_calls == 0, 1);
+
+    battery::g_enabled = true;
+    battery::g_interest_calls = 0;
+    mig::ReplySpec outEnabled;
+    expect("battery interest enabled before first report",
+           iokit::serve(mig::Kobj::kIoObject, rq, outEnabled) && outEnabled.ret == 0 &&
+               outEnabled.reply_notifier == 0xBEEF && battery::g_interest_calls == 1, 1);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());
